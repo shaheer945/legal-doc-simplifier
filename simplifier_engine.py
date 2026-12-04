@@ -125,8 +125,10 @@ RISKY_RULES = [
     {
         "key": "terminate_without_notice",
         "patterns": [
-            r"terminat[^.]{0,50}?without notice",
-            r"without notice[^.]{0,50}?terminat",
+            # "without notice" and variants: without prior notice,
+            # without any notice, without any prior notice.
+            r"terminat[^.]{0,60}?without (?:any )?(?:prior )?notice",
+            r"without (?:any )?(?:prior )?notice[^.]{0,60}?terminat",
         ],
         "severity": "High",
         "why": "The landlord can ask you to leave without giving you time to prepare.",
@@ -261,6 +263,46 @@ def _num_value(token):
     return NUMBER_WORDS.get(token)
 
 
+# Keyword groups for classifying a money amount: the NEAREST keyword
+# BEFORE the amount in its own sentence decides what the amount is.
+# ("The monthly rent is Rs. 12000, and the security deposit is Rs. 24000"
+# must give rent 12000 and deposit 24000 — a whole-sentence check would
+# see "deposit" in that sentence and wrongly give both amounts to it.)
+_AMOUNT_KEYWORDS = [
+    ("penalty", ["penalt", "late fee", "late payment"]),
+    ("deposit", ["deposit", "security"]),
+    ("rent", ["rent", "per month"]),
+]
+
+
+def _classify_amount(sentence, amount_start, amount_end):
+    """Classify one money amount by the nearest relevant keyword before it
+    in the same sentence; if no keyword sits before it, use the nearest
+    keyword after it. Returns 'penalty', 'deposit', 'rent', or None."""
+    low = sentence.lower()
+    before = low[:amount_start]
+    best = None  # (end position of the keyword, category)
+    for category, kws in _AMOUNT_KEYWORDS:
+        for kw in kws:
+            pos = before.rfind(kw)
+            if pos != -1:
+                end = pos + len(kw)
+                if best is None or end > best[0]:
+                    best = (end, category)
+    if best is not None:
+        return best[1]
+    after = low[amount_end:]
+    best = None  # (start position of the keyword, category)
+    for category, kws in _AMOUNT_KEYWORDS:
+        for kw in kws:
+            pos = after.find(kw)
+            if pos != -1 and (best is None or pos < best[0]):
+                best = (pos, category)
+    if best is not None:
+        return best[1]
+    return None
+
+
 def _fmt_money(value, unit=""):
     text = "Rs. {:,}".format(int(round(value)))
     return (text + " " + unit).strip() if unit else text
@@ -318,9 +360,11 @@ def extract_key_numbers(text):
             continue
         start, end = m.span()
         sent = ""
+        sent_start = None
         for a, b, s in spans:
             if a <= start < b:
                 sent = s
+                sent_start = a
                 break
         if not sent:
             sent = flat[max(0, start - 60):end + 60]
@@ -331,12 +375,25 @@ def extract_key_numbers(text):
             unit = "per day"
         elif "per month" in after:
             unit = "per month"
-        if penalty is None and ("penalt" in window or "late fee" in window
-                                or "late payment" in window):
+        if sent_start is not None:
+            category = _classify_amount(sent, start - sent_start,
+                                        end - sent_start)
+        else:
+            category = None
+        if category is None:
+            # Fall back to the whole-sentence keyword check (old behaviour).
+            if ("penalt" in window or "late fee" in window
+                    or "late payment" in window):
+                category = "penalty"
+            elif "deposit" in window or "security" in window:
+                category = "deposit"
+            elif "rent" in window or "per month" in window:
+                category = "rent"
+        if category == "penalty" and penalty is None:
             penalty = _fmt_money(value, unit)
-        elif deposit is None and ("deposit" in window or "security" in window):
+        elif category == "deposit" and deposit is None:
             deposit = _fmt_money(value, unit)
-        elif rent is None and ("rent" in window or "per month" in window):
+        elif category == "rent" and rent is None:
             rent = _fmt_money(value, unit)
 
     lock_in = _find_period(flat, "lock-in")
